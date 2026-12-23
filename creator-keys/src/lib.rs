@@ -644,6 +644,14 @@ pub mod constants {
             DataKey::ReferralEarnings(referrer.clone())
         }
 
+        pub fn referral_count(referrer: &Address) -> DataKey {
+            DataKey::ReferralCount(referrer.clone())
+        }
+
+        pub fn referral_reward_total(referrer: &Address) -> DataKey {
+            DataKey::ReferralRewardTotal(referrer.clone())
+        }
+
         pub fn whitelist_entry(key_id: &Address, wallet: &Address) -> DataKey {
             DataKey::WhitelistMap(key_id.clone(), wallet.clone())
         }
@@ -2167,30 +2175,16 @@ impl CreatorKeysContract {
 
             // Split protocol fee between treasury and referrer only when a referrer is provided
             if let Some(referrer_addr) = referrer {
-                let referral_amount = protocol_fee / 2;
-                let treasury_amount = protocol_fee - referral_amount;
+                // The referrer's count-based tier multiplier is applied to the
+                // reward (issue #1513).
+                let referral_amount =
+                    credit_trade_referral_reward(&env, &buyer, &referrer_addr, protocol_fee, false)?;
+                let treasury_amount = protocol_fee
+                    .checked_sub(referral_amount)
+                    .ok_or(ContractError::Overflow)?;
 
                 credit_treasury_balance(&env, treasury_amount)?;
                 credit_protocol_fee_recipient_balance(&env, treasury_amount)?;
-
-                if referral_amount > 0 {
-                    let ref_key = constants::storage::referral_earnings(&referrer_addr);
-                    let current_earnings: i128 =
-                        env.storage().persistent().get(&ref_key).unwrap_or(0);
-                    let new_earnings = current_earnings
-                        .checked_add(referral_amount)
-                        .ok_or(ContractError::Overflow)?;
-                    env.storage().persistent().set(&ref_key, &new_earnings);
-                    extend_key_ttl_to_full_window(&env, &ref_key);
-
-                    env.events().publish(
-                        (events::referral_fee_paid_topics(),),
-                        events::ReferralFeePaidEvent {
-                            referrer: referrer_addr,
-                            amount: referral_amount,
-                        },
-                    );
-                }
             } else {
                 // No referrer: full protocol fee goes to treasury and recipient
                 credit_treasury_balance(&env, protocol_fee)?;
@@ -2676,53 +2670,22 @@ impl CreatorKeysContract {
             // Split protocol fee between treasury and referrer only when a referrer is provided
             if let Some(referrer_addr) = referrer {
                 // Registered referrals pay the admin-configured share of the
-                // protocol fee (default 50%); explicit referrers keep the flat split.
-                let referral_amount = if from_registration {
-                    let bps: u32 = env
-                        .storage()
-                        .persistent()
-                        .get(&constants::storage::referral_fee_bps())
-                        .unwrap_or(5_000);
-                    protocol_fee
-                        .checked_mul(i128::from(bps))
-                        .ok_or(ContractError::Overflow)?
-                        / i128::from(fee::BPS_MAX)
-                } else {
-                    protocol_fee / 2
-                };
-                let treasury_amount = protocol_fee - referral_amount;
+                // protocol fee (default 50%); explicit referrers keep the flat
+                // split. The referrer's count-based tier multiplier is applied
+                // to the reward (issue #1513).
+                let referral_amount = credit_trade_referral_reward(
+                    &env,
+                    &buyer,
+                    &referrer_addr,
+                    protocol_fee,
+                    from_registration,
+                )?;
+                let treasury_amount = protocol_fee
+                    .checked_sub(referral_amount)
+                    .ok_or(ContractError::Overflow)?;
 
                 credit_treasury_balance(&env, treasury_amount)?;
                 credit_protocol_fee_recipient_balance(&env, treasury_amount)?;
-
-                if referral_amount > 0 {
-                    let ref_key = constants::storage::referral_earnings(&referrer_addr);
-                    let current_earnings: i128 =
-                        env.storage().persistent().get(&ref_key).unwrap_or(0);
-                    let new_earnings = current_earnings
-                        .checked_add(referral_amount)
-                        .ok_or(ContractError::Overflow)?;
-                    env.storage().persistent().set(&ref_key, &new_earnings);
-                    extend_key_ttl_to_full_window(&env, &ref_key);
-
-                    if from_registration {
-                        env.events().publish(
-                            (events::referral_reward_allocated_topics(),),
-                            events::ReferralRewardAllocatedEvent {
-                                referee: buyer.clone(),
-                                referrer: referrer_addr.clone(),
-                                amount: referral_amount,
-                            },
-                        );
-                    }
-                    env.events().publish(
-                        (events::referral_fee_paid_topics(),),
-                        events::ReferralFeePaidEvent {
-                            referrer: referrer_addr,
-                            amount: referral_amount,
-                        },
-                    );
-                }
             } else {
                 // No referrer: full protocol fee goes to treasury and recipient
                 credit_treasury_balance(&env, protocol_fee)?;
@@ -3017,7 +2980,7 @@ impl CreatorKeysContract {
         // configurable penalty from the proceeds and credit it to the
         // creator fee balance.
         let gross_proceeds = compute_sell_proceeds(&env, &creator, price)?;
-        accrue_sell_trade_fees(&env, &creator, price)?;
+        accrue_sell_trade_fees(&env, &creator, &seller, price)?;
 
         // Sell tax: deduct the creator's configured tax from their proceeds and
         // forward it to the buyback pool. The pool credit and the proceeds
@@ -12428,9 +12391,11 @@ impl CreatorKeysContract {
         Ok(())
     }
 
-    /// Links `referee` to `referrer`. Allowed once per referee and only before
-    /// the referee's referral reward has been paid. The next buy by the referee
-    /// without an explicit referrer pays the reward; later buys pay nothing.
+    /// Links `referee` to `referrer`, incrementing the referrer's referral
+    /// count. Allowed once per referee. A trade by the referee without an
+    /// explicit referrer pays the referrer on every referred trade (issue
+    /// #1513). Registering a wallet as its own referrer is rejected with
+    /// [`ContractError::SelfReferral`].
     pub fn register_referral(
         env: Env,
         referee: Address,
@@ -12438,7 +12403,7 @@ impl CreatorKeysContract {
     ) -> Result<(), ContractError> {
         referee.require_auth();
         if referee == referrer {
-            return Err(ContractError::InvalidReferrer);
+            return Err(ContractError::SelfReferral);
         }
         let key = constants::storage::referrer_of(&referee);
         if env.storage().persistent().has(&key) {
@@ -12447,11 +12412,54 @@ impl CreatorKeysContract {
         env.storage().persistent().set(&key, &referrer);
         extend_key_ttl_to_full_window(&env, &key);
 
+        // Track the referrer's referred-wallet count and emit a tier-upgrade
+        // event when the count crosses a milestone (issue #1513).
+        let count_key = constants::storage::referral_count(&referrer);
+        let old_count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let new_count = old_count.checked_add(1).ok_or(ContractError::Overflow)?;
+        env.storage().persistent().set(&count_key, &new_count);
+        extend_key_ttl_to_full_window(&env, &count_key);
+
+        let old_tier = referral_tier_for_count(old_count);
+        let new_tier = referral_tier_for_count(new_count);
+        if new_tier > old_tier {
+            env.events().publish(
+                events::referral_tier_upgraded_topics(&referrer),
+                events::ReferralTierUpgradedEvent {
+                    referrer: referrer.clone(),
+                    old_tier,
+                    new_tier,
+                    volume: i128::from(new_count),
+                    reward_rate_bps: referral_tier_multiplier_bps(new_count),
+                },
+            );
+        }
+
         env.events().publish(
             (events::referral_registered_topics(),),
             events::ReferralRegisteredEvent { referee, referrer },
         );
         Ok(())
+    }
+
+    /// Read-only view: aggregated referral statistics for `wallet` (issue
+    /// #1513).
+    ///
+    /// Returns the number of wallets referred, the count-based tier index
+    /// (`0` = 1x, `1` = 1.5x, `2` = 2x) and the cumulative referral rewards
+    /// ever credited (unaffected by [`Self::claim_referral_rewards`]).
+    pub fn get_referral_stats(env: Env, wallet: Address) -> ReferralStats {
+        let referral_count = read_referral_count(&env, &wallet);
+        let total_rewards_earned: i128 = env
+            .storage()
+            .persistent()
+            .get(&constants::storage::referral_reward_total(&wallet))
+            .unwrap_or(0);
+        ReferralStats {
+            referral_count,
+            tier: referral_tier_for_count(referral_count),
+            total_rewards_earned,
+        }
     }
 
     /// Read-only view: the referrer registered for `referee`, if any.
@@ -13470,7 +13478,7 @@ impl CreatorKeysContract {
                     }
                 }
 
-                accrue_sell_trade_fees(&env, &creator, price)?;
+                accrue_sell_trade_fees(&env, &creator, &seller, price)?;
                 order_proceeds = order_proceeds
                     .checked_add(proceeds)
                     .ok_or(ContractError::Overflow)?;
@@ -13656,7 +13664,7 @@ impl CreatorKeysContract {
                 }
 
                 let proceeds = compute_sell_proceeds(&env, &creator, price)?;
-                accrue_sell_trade_fees(&env, &creator, price)?;
+                accrue_sell_trade_fees(&env, &creator, &seller, price)?;
 
                 if let Some(created_at) = env
                     .storage()

@@ -570,7 +570,7 @@ fn test_early_access_mode_toggle_emits_event() {
 }
 
 #[test]
-fn test_registered_referral_first_trade_fee_and_claim() {
+fn test_registered_referral_rewards_on_every_trade_and_claim() {
     let (env, client, admin, _treasury) = setup_test();
     let creator = Address::generate(&env);
     register_creator(&env, &client, &creator);
@@ -581,7 +581,7 @@ fn test_registered_referral_first_trade_fee_and_claim() {
 
     assert_eq!(
         client.try_register_referral(&referee, &referee),
-        Err(Ok(ContractError::InvalidReferrer))
+        Err(Ok(ContractError::SelfReferral))
     );
     client.set_referral_fee_bps(&admin, &2000);
     client.register_referral(&referee, &referrer);
@@ -591,19 +591,115 @@ fn test_registered_referral_first_trade_fee_and_claim() {
         Err(Ok(ContractError::AlreadyRegistered))
     );
 
+    // Every referred trade pays the referrer 20% of the protocol fee.
     // First trade: price 100, protocol fee 10, referrer gets 20% = 2.
     client.buy_key(&creator, &referee, &1000i128, &None);
     assert_eq!(client.get_referral_earnings(&referrer), 2);
 
-    // Subsequent trades pay no referral fee.
+    // Second trade: price 200, protocol fee 20, referrer gets 20% = 4 (total 6).
     client.buy_key(&creator, &referee, &1000i128, &None);
-    assert_eq!(client.get_referral_earnings(&referrer), 2);
+    assert_eq!(client.get_referral_earnings(&referrer), 6);
 
     // Claim returns the accumulated amount and resets the balance.
-    assert_eq!(client.claim_referral_rewards(&referrer), 2);
+    assert_eq!(client.claim_referral_rewards(&referrer), 6);
     assert_eq!(client.get_referral_earnings(&referrer), 0);
     assert_eq!(
         client.try_claim_referral_rewards(&referrer),
         Err(Ok(ContractError::NotPositiveAmount))
     );
+    // The cumulative total is not reset by a claim.
+    assert_eq!(client.get_referral_stats(&referrer).total_rewards_earned, 6);
+}
+
+#[test]
+fn test_referral_tier_thresholds_and_multiplier() {
+    let (env, client, admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+    client.set_circuit_breaker_threshold(&admin, &1000u32);
+    client.set_referral_fee_bps(&admin, &2000);
+
+    let referrer = Address::generate(&env);
+
+    // 0–9 referrals → tier 0 (1x).
+    for _ in 0..9 {
+        let referee = Address::generate(&env);
+        client.register_referral(&referee, &referrer);
+    }
+    let stats = client.get_referral_stats(&referrer);
+    assert_eq!(stats.referral_count, 9);
+    assert_eq!(stats.tier, 0);
+
+    // The 10th referral crosses the first milestone → tier 1 (1.5x).
+    let tenth_referee = Address::generate(&env);
+    client.register_referral(&tenth_referee, &referrer);
+    let stats = client.get_referral_stats(&referrer);
+    assert_eq!(stats.referral_count, 10);
+    assert_eq!(stats.tier, 1);
+
+    // A referred trade is scaled by the 1.5x multiplier: price 100 → protocol
+    // fee 10 → 20% base = 2 → ×1.5 = 3.
+    client.buy_key(&creator, &tenth_referee, &1000i128, &None);
+    assert_eq!(client.get_referral_earnings(&referrer), 3);
+    assert_eq!(client.get_referral_stats(&referrer).total_rewards_earned, 3);
+
+    // Reach 50 referrals → tier 2 (2x).
+    for _ in 0..40 {
+        let referee = Address::generate(&env);
+        client.register_referral(&referee, &referrer);
+    }
+    let stats = client.get_referral_stats(&referrer);
+    assert_eq!(stats.referral_count, 50);
+    assert_eq!(stats.tier, 2);
+}
+
+#[test]
+fn test_referral_tier_two_doubles_reward() {
+    let (env, client, admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+    client.set_circuit_breaker_threshold(&admin, &1000u32);
+    client.set_referral_fee_bps(&admin, &2000);
+
+    let referrer = Address::generate(&env);
+
+    // 50 referrals → tier 2 (2x multiplier).
+    for _ in 0..50 {
+        let referee = Address::generate(&env);
+        client.register_referral(&referee, &referrer);
+    }
+    assert_eq!(client.get_referral_stats(&referrer).tier, 2);
+
+    // price 100 → protocol fee 10 → 20% base = 2 → ×2 = 4.
+    let referee = Address::generate(&env);
+    client.register_referral(&referee, &referrer);
+    client.buy_key(&creator, &referee, &1000i128, &None);
+    assert_eq!(client.get_referral_earnings(&referrer), 4);
+}
+
+#[test]
+fn test_referral_reward_credited_on_sell() {
+    use soroban_sdk::testutils::Ledger as _;
+
+    let (env, client, admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+    client.set_circuit_breaker_threshold(&admin, &1000u32);
+    client.set_referral_fee_bps(&admin, &2000);
+
+    let seller = Address::generate(&env);
+    let referrer = Address::generate(&env);
+    client.register_referral(&seller, &referrer);
+
+    // Buy: price 100 → protocol fee 10 → referral 20% = 2.
+    client.buy_key(&creator, &seller, &1000i128, &None);
+    assert_eq!(client.get_referral_earnings(&referrer), 2);
+
+    // Advance the ledger past the flash-loan guard so the sale is allowed.
+    env.ledger().with_mut(|l| l.sequence_number += 5);
+    client.sell_key(&creator, &seller, &None);
+
+    // Sell also pays: price 100 → protocol fee 10 → referral 20% = 2 (total 4).
+    assert_eq!(client.get_referral_earnings(&referrer), 4);
+    assert_eq!(client.get_referral_stats(&referrer).total_rewards_earned, 4);
 }

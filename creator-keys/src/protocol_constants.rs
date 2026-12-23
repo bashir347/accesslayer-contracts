@@ -125,6 +125,24 @@ pub const MAX_AIRDROP_RECIPIENTS: u32 = 50;
 /// Default referral fee basis points (20% of protocol fee).
 pub const DEFAULT_REFERRAL_FEE_BPS: u32 = 2000;
 
+/// Count-based referral tiers (issue #1513).
+///
+/// A referrer's tier is derived from the number of wallets that have registered
+/// them as their referrer. Each tier scales the referral reward proportionally:
+/// `1x` for 0–9 referrals, `1.5x` for 10–49, and `2x` for 50 and above.
+pub mod referral_tiers {
+    /// Highest referral count (inclusive) that still maps to tier 0 (1x).
+    pub const TIER_0_MAX_REFERRALS: u32 = 9;
+    /// Highest referral count (inclusive) that still maps to tier 1 (1.5x).
+    pub const TIER_1_MAX_REFERRALS: u32 = 49;
+    /// Tier 0 reward multiplier in basis points (1x).
+    pub const TIER_0_MULTIPLIER_BPS: u32 = 10_000;
+    /// Tier 1 reward multiplier in basis points (1.5x).
+    pub const TIER_1_MULTIPLIER_BPS: u32 = 15_000;
+    /// Tier 2 reward multiplier in basis points (2x).
+    pub const TIER_2_MULTIPLIER_BPS: u32 = 20_000;
+}
+
 /// Maximum number of discount tiers allowed.
 pub const MAX_DISCOUNT_TIERS: u32 = 5;
 

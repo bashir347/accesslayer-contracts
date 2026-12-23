@@ -382,6 +382,9 @@ pub enum ContractError {
     /// The transfer is blocked by the key's active transfer restrictions
     /// (recipient not on the transfer allowlist or the transfer lock is active).
     TransferNotAllowed = 205,
+    /// `register_referral` was called with the same wallet as both the referee
+    /// and the referrer (issue #1513).
+    SelfReferral = 206,
 }
 
 /// Errors raised by the redeemable event-pass key entrypoints

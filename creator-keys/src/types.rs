@@ -38,6 +38,24 @@ pub struct CooldownStatus {
     pub expires_at: u64,
 }
 
+/// Aggregated referral statistics for a wallet, returned by
+/// [`CreatorKeysContract::get_referral_stats`] (issue #1513).
+///
+/// # Fields
+/// - `referral_count` – number of wallets that have registered `wallet` as
+///   their referrer.
+/// - `tier` – count-based tier index: `0` for 0–9 referrals (1x multiplier),
+///   `1` for 10–49 (1.5x), and `2` for 50+ (2x).
+/// - `total_rewards_earned` – cumulative referral rewards ever credited to the
+///   wallet, independent of later claims.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ReferralStats {
+    pub referral_count: u32,
+    pub tier: u32,
+    pub total_rewards_earned: i128,
+}
+
 /// Response for bonding curve price simulation (simulate_buy / simulate_sell).
 ///
 /// Returns both the total cost (or proceeds) and the per-unit price for the

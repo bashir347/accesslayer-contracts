@@ -181,6 +181,12 @@ pub enum DataKey {
     Referrer(Address),
     /// Set once a referee's first referred trade has paid its referral reward.
     ReferralSettled(Address),
+    /// Number of wallets that have registered `referrer` as their referrer
+    /// (issue #1513). Drives the count-based referral tier.
+    ReferralCount(Address),
+    /// Cumulative referral rewards ever credited to a referrer, before any
+    /// claim (issue #1513).
+    ReferralRewardTotal(Address),
     /// Owner-set freeze flag on a `(key_id, wallet)` position.
     PositionFrozen(Address, Address),
     /// `true` when a key was registered via `register_key` in auction mode.
