@@ -379,6 +379,9 @@ pub enum DataKey {
     EventRedeemedCount(Address, u32),
     /// (key_id, holder) -> ledger until which redeemed keys are locked (issue #1257).
     EventLockUntil(Address, Address),
+    /// (referrer) -> number of wallets that registered this address as their
+    /// referrer. Drives the tier multiplier (issue #1513).
+    ReferralCount(Address),
 }
 
 /// Internal staking account keys that are not part of the public data-key ABI.

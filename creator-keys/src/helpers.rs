@@ -1039,31 +1039,109 @@ pub fn assert_within_holding_cap(
     Ok(())
 }
 
-/// Resolves the referrer for a buy. An explicit referrer wins; otherwise the
-/// buyer's registered referrer is used once, on their first referred trade.
-/// Returns the referrer and whether it came from the one-time registration.
+/// Resolves the referrer for a trade. An explicit referrer wins; otherwise the
+/// trader's registered referrer is used on every trade (issue #1513).
+///
+/// Returns the referrer and whether it came from the referee's registration
+/// (used to emit the registration-specific reward event).
 pub fn resolve_registered_referrer(
     env: &Env,
     buyer: &Address,
     explicit: Option<Address>,
 ) -> (Option<Address>, bool) {
-    if explicit.is_some() {
-        return (explicit, false);
-    }
-    let settled_key = constants::storage::referral_settled(buyer);
-    if env.storage().persistent().has(&settled_key) {
-        return (None, false);
+    if let Some(addr) = explicit {
+        return (Some(addr), false);
     }
     let registered: Option<Address> = env
         .storage()
         .persistent()
         .get(&constants::storage::referrer_of(buyer));
-    if registered.is_some() {
-        env.storage().persistent().set(&settled_key, &true);
-        extend_key_ttl_to_full_window(env, &settled_key);
-    }
     let is_registered = registered.is_some();
     (registered, is_registered)
+}
+
+/// Returns the referral tier for a given number of recruited referees (issue #1513).
+///
+/// - 0–9 referrals → [`ReferralTier::Tier1`] (1.0x)
+/// - 10–49 referrals → [`ReferralTier::Tier2`] (1.5x)
+/// - 50+ referrals → [`ReferralTier::Tier3`] (2.0x)
+pub fn referral_tier(referral_count: u32) -> crate::ReferralTier {
+    if referral_count >= 50 {
+        crate::ReferralTier::Tier3
+    } else if referral_count >= 10 {
+        crate::ReferralTier::Tier2
+    } else {
+        crate::ReferralTier::Tier1
+    }
+}
+
+/// Returns the tier multiplier in basis points (issue #1513).
+///
+/// - Tier1 → 10_000 bps (1.0x)
+/// - Tier2 → 15_000 bps (1.5x)
+/// - Tier3 → 20_000 bps (2.0x)
+pub fn tier_multiplier_bps(tier: crate::ReferralTier) -> u32 {
+    match tier {
+        crate::ReferralTier::Tier1 => 10_000,
+        crate::ReferralTier::Tier2 => 15_000,
+        crate::ReferralTier::Tier3 => 20_000,
+    }
+}
+
+/// Reads the number of wallets that have registered `referrer` as their referrer.
+pub fn get_referral_count(env: &Env, referrer: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&constants::storage::referral_count(referrer))
+        .unwrap_or(0)
+}
+
+/// Computes and credits the tiered referral reward for a trade (issue #1513).
+///
+/// `protocol_fee` is the protocol's share of the trade fee. The base reward is
+/// `protocol_fee * referral_rate_bps / 10000`, then multiplied by the
+/// referrer's tier multiplier. The resulting amount is added to the referrer's
+/// earnings ledger.
+///
+/// Returns the reward amount credited (may be zero).
+pub fn credit_referral_reward(
+    env: &Env,
+    protocol_fee: i128,
+    referrer: &Address,
+) -> Result<i128, ContractError> {
+    if protocol_fee <= 0 {
+        return Ok(0);
+    }
+    let referral_rate_bps: u32 = env
+        .storage()
+        .persistent()
+        .get(&constants::storage::referral_fee_bps())
+        .unwrap_or(5_000);
+    let base_reward = fee::apply_percentage_fee(protocol_fee, referral_rate_bps)
+        .ok_or(ContractError::Overflow)?;
+    if base_reward <= 0 {
+        return Ok(0);
+    }
+
+    let count = get_referral_count(env, referrer);
+    let tier = referral_tier(count);
+    let multiplier_bps = tier_multiplier_bps(tier);
+
+    let final_reward = fee::apply_percentage_fee(base_reward, multiplier_bps)
+        .ok_or(ContractError::Overflow)?;
+    if final_reward <= 0 {
+        return Ok(0);
+    }
+
+    let ref_key = constants::storage::referral_earnings(referrer);
+    let current_earnings: i128 = env.storage().persistent().get(&ref_key).unwrap_or(0);
+    let new_earnings = current_earnings
+        .checked_add(final_reward)
+        .ok_or(ContractError::Overflow)?;
+    env.storage().persistent().set(&ref_key, &new_earnings);
+    extend_key_ttl_to_full_window(env, &ref_key);
+
+    Ok(final_reward)
 }
 
 pub fn assert_creator_or_admin(
@@ -1775,6 +1853,7 @@ pub fn accrue_sell_trade_fees(
     env: &Env,
     creator: &Address,
     price: i128,
+    seller: &Address,
 ) -> Result<(), ContractError> {
     // Deduct the protocol trade fee first so the treasury is paid before the
     // creator/seller split is computed on the remainder.
@@ -1789,8 +1868,33 @@ pub fn accrue_sell_trade_fees(
     let (creator_fee, protocol_fee) =
         CreatorKeysContract::compute_fees_for_payment(env.clone(), net_price)?;
     credit_creator_fee(env, creator, creator_fee)?;
-    credit_treasury_balance(env, protocol_fee)?;
     credit_staking_rewards_pool(env, creator, protocol_fee)?;
+
+    // Look up the seller's registered referrer and route a tiered share of the
+    // protocol fee to them (issue #1513). The remainder goes to the treasury.
+    let referrer: Option<Address> = env
+        .storage()
+        .persistent()
+        .get(&constants::storage::referrer_of(seller));
+    let treasury_amount = if let Some(ref referrer_addr) = referrer {
+        let referral_amount = credit_referral_reward(env, protocol_fee, referrer_addr)?;
+        if referral_amount > 0 {
+            env.events().publish(
+                (events::referral_fee_paid_topics(),),
+                events::ReferralFeePaidEvent {
+                    referrer: referrer_addr.clone(),
+                    amount: referral_amount,
+                },
+            );
+        }
+        protocol_fee
+            .checked_sub(referral_amount)
+            .ok_or(ContractError::Overflow)?
+    } else {
+        protocol_fee
+    };
+
+    credit_treasury_balance(env, treasury_amount)?;
 
     if env
         .storage()
@@ -1798,7 +1902,7 @@ pub fn accrue_sell_trade_fees(
         .get::<DataKey, Address>(&constants::storage::PROTOCOL_FEE_RECIPIENT)
         .is_some()
     {
-        credit_protocol_fee_recipient_balance(env, protocol_fee)?;
+        credit_protocol_fee_recipient_balance(env, treasury_amount)?;
     }
 
     if let Some(royalty) = read_royalty_config(env, creator) {

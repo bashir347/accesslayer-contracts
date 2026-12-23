@@ -93,6 +93,33 @@ pub struct ProtocolStatus {
     pub min_investment_amount: i128,
 }
 
+/// Referral tier based on the number of wallets a referrer has recruited
+/// (issue #1513). Higher tiers multiply the referral reward.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[contracttype]
+#[repr(u32)]
+pub enum ReferralTier {
+    /// 0–9 referrals: 1.0x multiplier.
+    Tier1 = 1,
+    /// 10–49 referrals: 1.5x multiplier.
+    Tier2 = 2,
+    /// 50+ referrals: 2.0x multiplier.
+    Tier3 = 3,
+}
+
+/// Aggregated referral statistics for a wallet, returned by
+/// [`CreatorKeysContract::get_referral_stats`] (issue #1513).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ReferralStats {
+    /// Number of wallets that registered this address as their referrer.
+    pub referral_count: u32,
+    /// Current referral tier based on `referral_count`.
+    pub tier: ReferralTier,
+    /// Lifetime referral rewards earned (not yet claimed).
+    pub total_rewards_earned: i128,
+}
+
 /// Archive partition strategy for retention management.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[contracttype]
