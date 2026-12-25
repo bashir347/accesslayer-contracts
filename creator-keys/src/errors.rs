@@ -311,6 +311,8 @@ pub enum ContractError {
     PlatformPaused = 151,
     RoyaltyTooHigh = 152,
     BatchTooLarge = 153,
+    /// The creator has zero supply and cannot perform sell operations.
+    ZeroSupply = 154,
     /// A buy would exceed the configured price ceiling; cool-off is active.
     CeilingReached = 154,
     // --- Social recovery (guardian-based recovery) ---
