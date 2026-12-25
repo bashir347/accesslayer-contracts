@@ -15452,7 +15452,7 @@ impl CreatorKeysContract {
 
         let current_supply = profile.supply;
         if current_supply == 0 {
-            panic!("creator has zero supply, cannot sell");
+            return Err(ContractError::ZeroSupply);
         }
 
         let config = read_required_protocol_fee_config(&env).expect("fee config not set");
